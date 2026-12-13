@@ -110,3 +110,7 @@ To attach inline Kitty media playback (when linking `ftxui-org::media`), create 
 | `ftxui-org/code_highlight.hpp` | Dynamic Tree-sitter language probing and `HighlightCodeRange` for source blocks |
 | `ftxui-org/latex_unicode.hpp` | `RenderLatexInline` and 2D `RenderLatexBlock` math formatters |
 | `ftxui-org/media.hpp` | `MediaManager`, `IsSupportedMediaPath`, `ComputeFitDimensions` (part of `ftxui-org::media`) |
+
+## License
+
+Licensed under the [MIT License](LICENSE).
