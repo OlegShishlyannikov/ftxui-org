@@ -123,6 +123,7 @@ enum class HighlightKind {
   StatusStreaming,
   StatusRunning,
   StatusWaiting,
+  StatusError,
   PriorityA,
   PriorityB,
   PriorityC,

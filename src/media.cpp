@@ -492,6 +492,7 @@ struct FfmpegDecoder {
 
 struct MediaManager::Entry {
   std::string key;
+  std::string target;
   std::filesystem::path path;
   std::filesystem::file_time_type mtime{};
   bool has_mtime = false;
@@ -524,7 +525,6 @@ struct MediaManager::Entry {
   bool resize_needed = false;
   bool active_playback = false;
   bool audio_enabled = false;
-  bool user_paused = false;
   bool stop = false;
   bool worker_done = false;
   std::optional<double> pending_seek_delta;
@@ -868,6 +868,8 @@ void MediaManager::RunWorker(const std::shared_ptr<Entry>& entry) {
       Clock::now() + std::chrono::duration_cast<Clock::duration>(
                          std::chrono::duration<double>(cur_delay));
   bool audio_active = false;
+  bool audio_failed = false;
+  bool last_audio_enabled = false;
 
   for (;;) {
     bool do_resize = false;
@@ -894,7 +896,15 @@ void MediaManager::RunWorker(const std::shared_ptr<Entry>& entry) {
       if (entry->stop) {
         break;
       }
-      want_audio = entry->active_playback && entry->audio_enabled && dec.has_audio;
+      if (!entry->audio_enabled) {
+        audio_failed = false;
+      } else if (!last_audio_enabled) {
+        // Retry audio device on an explicit unmute transition.
+        audio_failed = false;
+      }
+      last_audio_enabled = entry->audio_enabled;
+      want_audio = entry->active_playback && entry->audio_enabled &&
+                   dec.has_audio && !audio_failed;
       if (entry->pending_seek_delta.has_value()) {
         seek_delta = entry->pending_seek_delta;
         entry->pending_seek_delta.reset();
@@ -908,7 +918,8 @@ void MediaManager::RunWorker(const std::shared_ptr<Entry>& entry) {
             return entry->stop || entry->resize_needed ||
                    entry->pending_seek_delta.has_value() ||
                    !entry->active_playback ||
-                   (entry->audio_enabled && dec.has_audio) != audio_active;
+                   (entry->audio_enabled && dec.has_audio && !audio_failed) !=
+                       audio_active;
           });
           continue;
         }
@@ -926,6 +937,9 @@ void MediaManager::RunWorker(const std::shared_ptr<Entry>& entry) {
           // Align interleaved audio packets straight to the visible frame.
           seek_delta = 0.0;
         }
+      } else {
+        // Prevent 100% CPU busy-spin when no audio device is available.
+        audio_failed = true;
       }
     }
 
@@ -1131,14 +1145,18 @@ ResolvedMedia MediaManager::Resolve(const LinkSpan& link,
     mtime = std::filesystem::last_write_time(resolved_path, ec);
   }
 
-  auto it = entries_.find(link.target);
+  const std::string cache_key =
+      link.target + "\x1f" + std::to_string(link.attr_width_px) + "\x1f" +
+      std::to_string(mc) + "x" + std::to_string(mr) +
+      (allow_upscale_ ? "u" : "n");
+
+  auto it = entries_.find(cache_key);
   if (it != entries_.end()) {
     auto& entry = it->second.first;
     lru_.splice(lru_.begin(), lru_, it->second.second);
     const bool stale = (entry->path != resolved_path) ||
                        (entry->has_mtime != exists) ||
-                       (exists && entry->mtime != mtime) ||
-                       (entry->attr_width_px != link.attr_width_px);
+                       (exists && entry->mtime != mtime);
     if (stale) {
       auto old = std::move(entry);
       lru_.erase(it->second.second);
@@ -1150,7 +1168,8 @@ ResolvedMedia MediaManager::Resolve(const LinkSpan& link,
 
   if (it == entries_.end()) {
     auto entry = std::make_shared<Entry>();
-    entry->key = link.target;
+    entry->key = cache_key;
+    entry->target = link.target;
     entry->path = resolved_path;
     entry->mtime = mtime;
     entry->has_mtime = exists;
@@ -1166,9 +1185,9 @@ ResolvedMedia MediaManager::Resolve(const LinkSpan& link,
     entry->cell_h = ch;
     entry->missing = !exists;
 
-    lru_.push_front(link.target);
+    lru_.push_front(cache_key);
     auto [inserted, _] =
-        entries_.emplace(link.target, std::make_pair(entry, lru_.begin()));
+        entries_.emplace(cache_key, std::make_pair(entry, lru_.begin()));
     it = inserted;
     if (exists) {
       StartWorker(entry);
@@ -1177,17 +1196,12 @@ ResolvedMedia MediaManager::Resolve(const LinkSpan& link,
   } else {
     auto& entry = it->second.first;
     if (!entry->missing &&
-        (entry->last_max_cols != mc || entry->last_max_rows != mr ||
-         entry->last_cell_w != cw || entry->last_cell_h != ch)) {
-      entry->last_max_cols = mc;
-      entry->last_max_rows = mr;
+        (entry->last_cell_w != cw || entry->last_cell_h != ch)) {
       entry->last_cell_w = cw;
       entry->last_cell_h = ch;
       bool restart_static = false;
       {
         const std::lock_guard<std::mutex> lock(entry->mu);
-        entry->desired_max_cols = mc;
-        entry->desired_max_rows = mr;
         entry->cell_w = cw;
         entry->cell_h = ch;
         entry->resize_needed = true;
@@ -1235,7 +1249,7 @@ void MediaManager::RefreshActivePlayback() {
     if (it == entries_.end()) continue;
     auto& entry = it->second.first;
     const bool want = enabled_ && !paused_all_ && entry->is_animated &&
-                      visible_keys_.contains(key) && !entry->paused &&
+                      visible_keys_.contains(entry->target) && !entry->paused &&
                       active_count < kMaxActiveVideos;
     if (want) {
       ++active_count;
@@ -1257,43 +1271,57 @@ void MediaManager::OnVisibleChanged(
 }
 
 void MediaManager::TogglePlay(const LinkSpan& link) {
-  auto it = entries_.find(link.target);
-  if (it == entries_.end()) return;
-  auto& entry = it->second.first;
-  if (!entry->is_animated) return;
-  entry->paused = !entry->paused;
-  {
-    const std::lock_guard<std::mutex> lock(entry->mu);
-    entry->user_paused = entry->paused;
+  bool toggled = false;
+  for (auto& [k, pair] : entries_) {
+    (void)k;
+    auto& entry = pair.first;
+    if (entry->target != link.target || !entry->is_animated) continue;
+    entry->paused = !entry->paused;
+    toggled = true;
   }
-  RefreshActivePlayback();
+  if (toggled) {
+    RefreshActivePlayback();
+  }
 }
 
 void MediaManager::ToggleMute(const LinkSpan& link) {
-  auto it = entries_.find(link.target);
-  if (it == entries_.end()) return;
-  auto& entry = it->second.first;
-  if (!entry->has_audio) return;
-  const bool next_muted = !entry->muted;
+  bool found = false;
+  bool next_muted = true;
+  for (auto& [k, pair] : entries_) {
+    (void)k;
+    auto& entry = pair.first;
+    if (entry->target == link.target && entry->has_audio) {
+      next_muted = !entry->muted;
+      found = true;
+      break;
+    }
+  }
+  if (!found) return;
   if (!next_muted) {
     for (auto& [k, pair] : entries_) {
       (void)k;
       pair.first->muted = true;
     }
   }
-  entry->muted = next_muted;
+  for (auto& [k, pair] : entries_) {
+    (void)k;
+    if (pair.first->target == link.target && pair.first->has_audio) {
+      pair.first->muted = next_muted;
+    }
+  }
   RefreshActivePlayback();
 }
 
 void MediaManager::Seek(const LinkSpan& link, double delta_seconds) {
-  auto it = entries_.find(link.target);
-  if (it == entries_.end()) return;
-  auto& entry = it->second.first;
-  if (!entry->is_animated) return;
-  const std::lock_guard<std::mutex> lock(entry->mu);
-  entry->pending_seek_delta =
-      entry->pending_seek_delta.value_or(0.0) + delta_seconds;
-  entry->cv.notify_all();
+  for (auto& [k, pair] : entries_) {
+    (void)k;
+    auto& entry = pair.first;
+    if (entry->target != link.target || !entry->is_animated) continue;
+    const std::lock_guard<std::mutex> lock(entry->mu);
+    entry->pending_seek_delta =
+        entry->pending_seek_delta.value_or(0.0) + delta_seconds;
+    entry->cv.notify_all();
+  }
 }
 
 MediaHooks MediaManager::MakeHooks() {

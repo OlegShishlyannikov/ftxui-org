@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -347,7 +349,7 @@ std::optional<HighlightKind> MapCaptureName(std::string_view name) {
 
 bool EvaluatePredicates(const TSQuery* query,
                         const TSQueryMatch& match,
-                        const std::string& source) {
+                        std::string_view source) {
   uint32_t step_count = 0;
   const TSQueryPredicateStep* steps =
       ts_query_predicates_for_pattern(query, match.pattern_index, &step_count);
@@ -361,7 +363,7 @@ bool EvaluatePredicates(const TSQuery* query,
         const uint32_t a = ts_node_start_byte(match.captures[i].node);
         const uint32_t b = ts_node_end_byte(match.captures[i].node);
         if (b >= a && b <= source.size()) {
-          return std::string_view(source).substr(a, b - a);
+          return source.substr(a, b - a);
         }
       }
     }
@@ -422,12 +424,28 @@ bool EvaluatePredicates(const TSQuery* query,
         const auto lhs = capture_text(steps[i + 1].value_id);
         const std::string pat(string_val(steps[i + 2].value_id));
         if (lhs.has_value()) {
-          try {
-            const std::regex re(pat, std::regex::ECMAScript);
-            const bool matched = std::regex_search(lhs->begin(), lhs->end(), re);
+          static std::mutex g_re_mu;
+          static std::unordered_map<std::string, std::optional<std::regex>>
+              g_re_cache;
+          const std::regex* cached_re = nullptr;
+          {
+            const std::lock_guard<std::mutex> lock(g_re_mu);
+            auto [it, inserted] = g_re_cache.emplace(pat, std::nullopt);
+            if (inserted) {
+              try {
+                it->second.emplace(pat, std::regex::ECMAScript);
+              } catch (const std::regex_error&) {
+                // Ignore unsupported regex dialect extensions in external queries.
+              }
+            }
+            if (it->second.has_value()) {
+              cached_re = &*it->second;
+            }
+          }
+          if (cached_re != nullptr) {
+            const bool matched =
+                std::regex_search(lhs->begin(), lhs->end(), *cached_re);
             if (negate ? matched : !matched) return false;
-          } catch (const std::regex_error&) {
-            // Ignore unsupported regex dialect extensions in external queries.
           }
         }
       }
@@ -437,46 +455,52 @@ bool EvaluatePredicates(const TSQuery* query,
   return true;
 }
 
-void HighlightLeavesHeuristic(TSNode node,
+void HighlightLeavesHeuristic(TSNode root,
                               uint32_t min_byte,
                               uint32_t max_byte,
                               std::vector<HighlightSpan>& out) {
-  const uint32_t a = std::max(min_byte, ts_node_start_byte(node));
-  const uint32_t b = std::min(max_byte, ts_node_end_byte(node));
-  if (b <= a) {
-    return;
-  }
-  const std::string_view type = ts_node_type(node);
-  if (type.find("comment") != std::string_view::npos) {
-    out.push_back({a, b, HighlightKind::CodeComment});
-    return;
-  }
-  if (type.find("string") != std::string_view::npos ||
-      type == "char_literal") {
-    out.push_back({a, b, HighlightKind::CodeString});
-    return;
-  }
-  const uint32_t count = ts_node_child_count(node);
-  if (count == 0) {
-    if (type.find("number") != std::string_view::npos ||
-        type.find("integer") != std::string_view::npos ||
-        type.find("float") != std::string_view::npos) {
-      out.push_back({a, b, HighlightKind::CodeNumber});
-    } else if (type == "true" || type == "false" || type == "null" ||
-               type == "nil" || type == "none" ||
-               type.find("boolean") != std::string_view::npos) {
-      out.push_back({a, b, HighlightKind::CodeConstant});
-    } else if (type.find("type") != std::string_view::npos &&
-               ts_node_is_named(node)) {
-      out.push_back({a, b, HighlightKind::CodeType});
-    } else if (type == "property_identifier" || type == "field_identifier") {
-      out.push_back({a, b, HighlightKind::CodeProperty});
+  TSTreeCursor cursor = ts_tree_cursor_new(root);
+  auto visit = [&](auto& self) -> void {
+    const TSNode node = ts_tree_cursor_current_node(&cursor);
+    const uint32_t a = std::max(min_byte, ts_node_start_byte(node));
+    const uint32_t b = std::min(max_byte, ts_node_end_byte(node));
+    if (b <= a) {
+      return;
     }
-    return;
-  }
-  for (uint32_t i = 0; i < count; ++i) {
-    HighlightLeavesHeuristic(ts_node_child(node, i), min_byte, max_byte, out);
-  }
+    const std::string_view type = ts_node_type(node);
+    if (type.find("comment") != std::string_view::npos) {
+      out.push_back({a, b, HighlightKind::CodeComment});
+      return;
+    }
+    if (type.find("string") != std::string_view::npos ||
+        type == "char_literal") {
+      out.push_back({a, b, HighlightKind::CodeString});
+      return;
+    }
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+      if (type.find("number") != std::string_view::npos ||
+          type.find("integer") != std::string_view::npos ||
+          type.find("float") != std::string_view::npos) {
+        out.push_back({a, b, HighlightKind::CodeNumber});
+      } else if (type == "true" || type == "false" || type == "null" ||
+                 type == "nil" || type == "none" ||
+                 type.find("boolean") != std::string_view::npos) {
+        out.push_back({a, b, HighlightKind::CodeConstant});
+      } else if (type.find("type") != std::string_view::npos &&
+                 ts_node_is_named(node)) {
+        out.push_back({a, b, HighlightKind::CodeType});
+      } else if (type == "property_identifier" || type == "field_identifier") {
+        out.push_back({a, b, HighlightKind::CodeProperty});
+      }
+      return;
+    }
+    do {
+      self(self);
+    } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_goto_parent(&cursor);
+  };
+  visit(visit);
+  ts_tree_cursor_delete(&cursor);
 }
 
 struct LoadedGrammar {
@@ -613,6 +637,105 @@ CodeLanguageStatus ProbeCodeLanguage(std::string_view lang) {
   return st;
 }
 
+namespace {
+
+// Content-addressed bounded LRU cache for sub-language syntax highlighting.
+// Keys are (canonical_lang, block_text); values store 0-based relative spans
+// that are shifted by start_byte on lookup.
+class CodeHighlightCache {
+ public:
+  static constexpr size_t kMaxEntries = 512;
+  static constexpr size_t kMaxTotalBytes = 2u * 1024u * 1024u;
+  static constexpr size_t kMaxSingleBlockBytes = 64u * 1024u;
+
+  bool LookupAndAppend(std::string_view lang,
+                       std::string_view code,
+                       uint32_t base_offset,
+                       std::vector<HighlightSpan>& out) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = index_.find(KeyView{lang, code});
+    if (it == index_.end()) {
+      return false;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    const auto& spans = it->second->spans;
+    out.reserve(out.size() + spans.size());
+    for (const auto& s : spans) {
+      out.push_back({base_offset + s.start_byte, base_offset + s.end_byte,
+                     s.kind});
+    }
+    return true;
+  }
+
+  void Insert(std::string_view lang,
+              std::string_view code,
+              std::vector<HighlightSpan> rel_spans) {
+    if (code.size() > kMaxSingleBlockBytes) {
+      return;
+    }
+    const size_t approx_bytes =
+        lang.size() + code.size() + rel_spans.size() * sizeof(HighlightSpan);
+    if (approx_bytes > kMaxTotalBytes) {
+      return;
+    }
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (const auto it = index_.find(KeyView{lang, code}); it != index_.end()) {
+      total_bytes_ -= it->second->approx_bytes;
+      it->second->spans = std::move(rel_spans);
+      it->second->approx_bytes = approx_bytes;
+      total_bytes_ += approx_bytes;
+      lru_.splice(lru_.begin(), lru_, it->second);
+    } else {
+      lru_.emplace_front(Entry{std::string(lang), std::string(code),
+                               std::move(rel_spans), approx_bytes});
+      const auto node_it = lru_.begin();
+      index_.emplace(KeyView{node_it->lang, node_it->code}, node_it);
+      total_bytes_ += approx_bytes;
+    }
+    while (lru_.size() > kMaxEntries || total_bytes_ > kMaxTotalBytes) {
+      const auto& victim = lru_.back();
+      index_.erase(KeyView{victim.lang, victim.code});
+      total_bytes_ -= victim.approx_bytes;
+      lru_.pop_back();
+    }
+  }
+
+ private:
+  struct Entry {
+    std::string lang;
+    std::string code;
+    std::vector<HighlightSpan> spans;
+    size_t approx_bytes = 0;
+  };
+
+  struct KeyView {
+    std::string_view lang;
+    std::string_view code;
+
+    bool operator==(const KeyView& other) const noexcept = default;
+  };
+
+  struct KeyViewHash {
+    size_t operator()(const KeyView& k) const noexcept {
+      const size_t h1 = std::hash<std::string_view>{}(k.lang);
+      const size_t h2 = std::hash<std::string_view>{}(k.code);
+      return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+  };
+
+  std::mutex mu_;
+  std::list<Entry> lru_;
+  std::unordered_map<KeyView, std::list<Entry>::iterator, KeyViewHash> index_;
+  size_t total_bytes_ = 0;
+};
+
+CodeHighlightCache& GlobalHighlightCache() {
+  static CodeHighlightCache cache;
+  return cache;
+}
+
+}  // namespace
+
 void HighlightCodeRange(std::string_view lang,
                         const OrgSnapshot& snap,
                         int content_start_line,
@@ -637,70 +760,72 @@ void HighlightCodeRange(std::string_view lang,
     return;
   }
 
-  struct ParserHolder {
-    TSParser* ptr = ts_parser_new();
-    ~ParserHolder() {
-      if (ptr) ts_parser_delete(ptr);
+  const std::string_view code =
+      std::string_view(snap.source).substr(start_byte, end_byte - start_byte);
+  auto& cache = GlobalHighlightCache();
+  if (cache.LookupAndAppend(canonical, code, start_byte, out)) {
+    return;
+  }
+
+  struct ThreadResources {
+    TSParser* parser = ts_parser_new();
+    TSQueryCursor* cursor = ts_query_cursor_new();
+    ~ThreadResources() {
+      if (cursor) ts_query_cursor_delete(cursor);
+      if (parser) ts_parser_delete(parser);
     }
   };
-  thread_local ParserHolder holder;
-  TSParser* parser = holder.ptr;
+  thread_local ThreadResources res;
+  TSParser* parser = res.parser;
   if (!parser || !ts_parser_set_language(parser, grammar.language)) {
     return;
   }
-  const TSRange range{
-      TSPoint{static_cast<uint32_t>(content_start_line), 0},
-      TSPoint{static_cast<uint32_t>(last_line),
-              end_byte - snap.line_starts[static_cast<size_t>(last_line)]},
-      start_byte,
-      end_byte,
-  };
-  ts_parser_set_included_ranges(parser, &range, 1);
 
-  TSTree* tree = ts_parser_parse_string(
-      parser, nullptr, snap.source.data(),
-      static_cast<uint32_t>(snap.source.size()));
+  const uint32_t code_len = static_cast<uint32_t>(code.size());
+  TSTree* tree = ts_parser_parse_string(parser, nullptr, code.data(), code_len);
   if (!tree) {
     return;
   }
 
+  std::vector<HighlightSpan> rel_spans;
   const TSNode root = ts_tree_root_node(tree);
   if (!grammar.query) {
-    HighlightLeavesHeuristic(root, start_byte, end_byte, out);
-    ts_tree_delete(tree);
-    return;
-  }
+    HighlightLeavesHeuristic(root, 0, code_len, rel_spans);
+  } else if (res.cursor) {
+    ts_query_cursor_set_byte_range(res.cursor, 0, code_len);
+    ts_query_cursor_exec(res.cursor, grammar.query, root);
 
-  TSQueryCursor* cursor = ts_query_cursor_new();
-  ts_query_cursor_set_byte_range(cursor, start_byte, end_byte);
-  ts_query_cursor_exec(cursor, grammar.query, root);
-
-  TSQueryMatch match{};
-  uint32_t capture_idx = 0;
-  while (ts_query_cursor_next_capture(cursor, &match, &capture_idx)) {
-    if (!EvaluatePredicates(grammar.query, match, snap.source)) {
-      continue;
-    }
-    const TSQueryCapture& cap = match.captures[capture_idx];
-    uint32_t name_len = 0;
-    const char* name_ptr =
-        ts_query_capture_name_for_id(grammar.query, cap.index, &name_len);
-    if (!name_ptr) {
-      continue;
-    }
-    const auto kind = MapCaptureName(std::string_view(name_ptr, name_len));
-    if (!kind.has_value()) {
-      continue;
-    }
-    const uint32_t a = std::max(start_byte, ts_node_start_byte(cap.node));
-    const uint32_t b = std::min(end_byte, ts_node_end_byte(cap.node));
-    if (b > a) {
-      out.push_back({a, b, *kind});
+    TSQueryMatch match{};
+    uint32_t capture_idx = 0;
+    while (ts_query_cursor_next_capture(res.cursor, &match, &capture_idx)) {
+      if (!EvaluatePredicates(grammar.query, match, code)) {
+        continue;
+      }
+      const TSQueryCapture& cap = match.captures[capture_idx];
+      uint32_t name_len = 0;
+      const char* name_ptr =
+          ts_query_capture_name_for_id(grammar.query, cap.index, &name_len);
+      if (!name_ptr) {
+        continue;
+      }
+      const auto kind = MapCaptureName(std::string_view(name_ptr, name_len));
+      if (!kind.has_value()) {
+        continue;
+      }
+      const uint32_t a = std::min(code_len, ts_node_start_byte(cap.node));
+      const uint32_t b = std::min(code_len, ts_node_end_byte(cap.node));
+      if (b > a) {
+        rel_spans.push_back({a, b, *kind});
+      }
     }
   }
-
-  ts_query_cursor_delete(cursor);
   ts_tree_delete(tree);
+
+  out.reserve(out.size() + rel_spans.size());
+  for (const auto& s : rel_spans) {
+    out.push_back({start_byte + s.start_byte, start_byte + s.end_byte, s.kind});
+  }
+  cache.Insert(canonical, code, std::move(rel_spans));
 }
 
 }  // namespace ftxui_org

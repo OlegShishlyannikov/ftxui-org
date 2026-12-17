@@ -25,8 +25,9 @@ struct VisualRow {
   bool continuation = false;
   bool is_fold_header = false;
   bool is_folded = false;
-  int guide_levels = 0;          // Number of vertical indent guides prefixed to row.
-  uint64_t guide_readonly_mask = 0;  // Bit (level-1) set when that section is readonly.
+  int guide_levels = 0;          // Number of vertical indent columns prefixed to row.
+  uint64_t guide_present_mask = ~uint64_t{0};  // Bit (abs_level-1) set when an open heading exists.
+  uint64_t guide_readonly_mask = 0;  // Bit (abs_level-1) set when that section is readonly.
   int indent_cols = 0;           // Visual column width occupied by the indent prefix.
   int media_row = -1;       // 0 .. media_total - 1; -1 for regular text lines.
   int media_total = 0;
@@ -86,6 +87,7 @@ struct OrgViewCallbacks {
       on_replace_text;
   std::function<void(const CodeBlockSpan&, const std::string& content)>
       on_copy_block;
+  std::function<void(const std::string& content)> on_copy_selection;
 };
 
 struct OrgViewOptions {
@@ -146,6 +148,8 @@ class OrgViewModel {
   bool IsLineBodyFolded(int source_line) const;
   void SetHighlightedLines(std::unordered_set<int> lines);
   void ClearHighlightedLines();
+  void SetErrorLines(std::unordered_set<int> lines);
+  void ClearErrorLines();
   void SetIndentBaseLevel(int base_level);
   void SetInlineMediaEnabled(bool enabled);
   bool InlineMediaEnabled() const { return inline_media_enabled_; }
@@ -223,6 +227,14 @@ class OrgViewModel {
                             bool clamp_to_edit = false);
   bool HandleEditEvent(const ftxui::Event& event, int width, int viewport_rows);
 
+  bool BeginViewSelectionAt(int visual_row, int col, int width);
+  bool ExtendViewSelectionTo(int visual_row, int col, int width);
+  bool IsViewSelecting() const { return view_selecting_; }
+  bool HasViewSelection() const;
+  std::pair<uint32_t, uint32_t> ViewSelectionRange() const;
+  std::string ExtractViewSelectedText() const;
+  void ClearViewSelection();
+
   ftxui::Element Render(int width, int viewport_rows, bool focused);
 
  private:
@@ -274,6 +286,14 @@ class OrgViewModel {
     std::vector<TableCellLayout> cells;
   };
 
+  struct ViewCellSpan {
+    uint32_t start = 0;
+    uint32_t end = 0;
+    int source_line = 0;
+    bool valid = false;
+  };
+  ViewCellSpan ResolveViewCellAt(int visual_row, int col, int width);
+
   bool LineOverlapsEdit(int source_line) const;
   bool ShouldConcealLine(int source_line) const;
   bool ShouldRenderMathOnLine(int source_line) const;
@@ -290,6 +310,7 @@ class OrgViewModel {
   std::unordered_set<int> folded_lines_;
   std::unordered_set<int> body_folded_lines_;
   std::unordered_set<int> highlighted_lines_;
+  std::unordered_set<int> error_lines_;
   std::unordered_set<int> folded_media_lines_;
   std::unordered_set<int> readonly_headline_lines_;
   std::unordered_set<std::string> last_visible_media_;
@@ -310,6 +331,9 @@ class OrgViewModel {
   int hovered_link_line_ = -1;
   uint32_t hovered_link_start_ = 0;
   uint32_t hovered_link_end_ = 0;
+  bool view_selecting_ = false;
+  std::optional<ViewCellSpan> view_sel_anchor_;
+  std::optional<ViewCellSpan> view_sel_head_;
   int scroll_y_ = 0;
   bool pin_cursor_ = true;
 

@@ -23,8 +23,7 @@ if(NOT TARGET ftxui-kitty::ftxui-kitty)
   FetchContent_Declare(
     ftxui_kitty
     GIT_REPOSITORY https://github.com/OlegShishlyannikov/FTXUI-kitty.git
-    GIT_TAG main
-    GIT_SHALLOW TRUE
+    GIT_TAG eb46e842c1e431e92d562fae826477c7036920b2
   )
   FetchContent_MakeAvailable(ftxui_kitty)
 endif()
@@ -41,6 +40,7 @@ if(NOT TARGET tree-sitter)
   FetchContent_Declare(
     tree_sitter
     URL https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.26.9.tar.gz
+    URL_HASH SHA256=8e14780500933f43d86662fcaa1b0ce99ebe9c220f4680bc929dce09a0e0cfc6
   )
   FetchContent_MakeAvailable(tree_sitter)
   if(_ftxui_org_had_shared)
@@ -53,6 +53,7 @@ endif()
 FetchContent_Declare(
   tree_sitter_org_src
   URL https://github.com/nvim-orgmode/tree-sitter-org/archive/219c0b27fdb2c0aeb43841f23f03d6f54657f288.tar.gz
+  URL_HASH SHA256=08258dc57ab44b8685ed9aa4a93b6b2872ff8b4addd7293d6ab46bd12ff5a65c
 )
 FetchContent_MakeAvailable(tree_sitter_org_src)
 
@@ -76,7 +77,14 @@ add_library(ftxui-org STATIC
   src/code_highlight.cpp
   src/latex_unicode.cpp
   src/syntax.cpp
+  src/syntax_inline.cpp
+  src/syntax_walk.cpp
+  src/syntax_incremental.cpp
   src/org_view.cpp
+  src/org_view_text.cpp
+  src/org_view_navigation.cpp
+  src/org_view_edit.cpp
+  src/org_view_render.cpp
 )
 add_library(ftxui-org::ftxui-org ALIAS ftxui-org)
 
@@ -131,6 +139,7 @@ if(FTXUI_ORG_BUILD_MEDIA)
     FetchContent_Declare(
       SDL3
       URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+      URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
     )
     FetchContent_MakeAvailable(SDL3)
   endif()
